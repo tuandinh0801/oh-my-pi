@@ -6,15 +6,22 @@ export async function readXmlPart(zip: ZipPackage, path: string, rootName: strin
 	if (!bytes) return undefined;
 	try {
 		const root = Bun.XML.parse(bytes, { compact: false });
-		return root.name === rootName ? root : undefined;
+		return localName(root.name) === localName(rootName) ? root : undefined;
 	} catch (error) {
 		if (error instanceof SyntaxError) throw new SyntaxError(`${path}: ${error.message}`, { cause: error });
 		throw error;
 	}
 }
 
+/** Local part of a qualified name, so `x:worksheet` matches a caller asking for `worksheet`. */
+function localName(name: string): string {
+	const colon = name.indexOf(":");
+	return colon === -1 ? name : name.slice(colon + 1);
+}
+
 function hasName(item: Bun.XML.Node["children"][number], name: string): item is Bun.XML.Node {
-	return typeof item === "object" && "name" in item && item.name === name;
+	if (typeof item !== "object" || !("name" in item)) return false;
+	return item.name === name || localName(item.name) === localName(name);
 }
 
 /** Direct children with this qualified name, in document order. */

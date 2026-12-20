@@ -49,6 +49,26 @@ describe("XlsxConverter", () => {
 		);
 	});
 
+	it("reads a worksheet whose elements use a namespace prefix (issue #23567)", async () => {
+		const cells =
+			'<x:sheetData><x:row r="1"><x:c r="A1" t="inlineStr"><x:is><x:t>HELLO</x:t></x:is></x:c></x:row></x:sheetData>';
+		const bytes = await encodeArchive("zip", [
+			[
+				"xl/workbook.xml",
+				`<x:workbook xmlns:x="${NS}" xmlns:r="${REL_NS}"><x:sheets><x:sheet name="Demo" sheetId="1" r:id="rId1"/></x:sheets></x:workbook>`,
+			],
+			[
+				"xl/_rels/workbook.xml.rels",
+				`<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${REL_NS}/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`,
+			],
+			["xl/worksheets/sheet1.xml", `<x:worksheet xmlns:x="${NS}">${cells}</x:worksheet>`],
+		]);
+
+		const { markdown } = await new XlsxConverter().convert(Buffer.from(bytes), { extension: ".xlsx" });
+
+		expect(markdown).toBe("## Demo\n\n| HELLO |\n| --- |");
+	});
+
 	it("preserves spaces between rich text runs and pads shorter rows", async () => {
 		const input = await workbook(
 			['<si><r><t xml:space="preserve"> 001 </t></r><r><t>&amp; true</t></r></si>'],
