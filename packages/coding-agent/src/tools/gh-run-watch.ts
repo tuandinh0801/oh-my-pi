@@ -180,8 +180,21 @@ export function getRunOutcome(value: string | undefined): "success" | "failure" 
 	return "pending";
 }
 
+/** A job GitHub has not finished: queued, in progress, waiting, pending, or requested. */
+export function isPendingJob(job: GhRunJobSnapshot): boolean {
+	if (job.status === undefined || job.status === "completed") return false;
+	return job.conclusion === undefined || !JOB_FAILURE_CONCLUSIONS.has(job.conclusion);
+}
+
 export function getRunSnapshotOutcome(run: GhRunSnapshot): "success" | "failure" | "pending" {
 	if (run.status !== "completed") {
+		return "pending";
+	}
+
+	// A run can already read completed/success while its jobs endpoint still
+	// lists a job that has not finished. Trust the unfinished job over the
+	// run conclusion so a watch does not report success and stop polling.
+	if (run.jobs.some(isPendingJob)) {
 		return "pending";
 	}
 
@@ -403,6 +416,9 @@ export function formatRunWatchResult(
 			...renderFailedJobLogs(failedJobLogs, options?.mode === "full" ? { mode: "full" } : { mode: "tail", tail }),
 		);
 		lines.push("Run failed.");
+	} else if (getRunSnapshotOutcome(run) === "pending") {
+		lines.push("");
+		lines.push("Run still has unfinished jobs.");
 	} else if (getRunOutcome(run.conclusion) === "success") {
 		lines.push("");
 		lines.push("All jobs passed.");
@@ -640,7 +656,9 @@ export async function fetchRunsForCommit(
 				let jobs = completed ? completedRunJobsCache?.get(run.id) : undefined;
 				if (!jobs) {
 					jobs = await fetchRunJobs(cwd, repo, run.id, signal);
-					if (completed) completedRunJobsCache?.set(run.id, jobs);
+					// A completed run whose jobs are still unfinished is not stable:
+					// caching it would freeze the pending job and hide its next update.
+					if (completed && !jobs.some(isPendingJob)) completedRunJobsCache?.set(run.id, jobs);
 				}
 				return normalizeRunSnapshot(run, jobs);
 			}),
@@ -812,7 +830,7 @@ export async function executeRunWatch(
 			});
 
 			let failedJobs = run.jobs.filter(isFailedJob);
-			const runCompleted = run.status === "completed";
+			const runCompleted = getRunSnapshotOutcome(run) !== "pending";
 
 			if (failedJobs.length > 0) {
 				if (!runCompleted && graceSeconds > 0) {

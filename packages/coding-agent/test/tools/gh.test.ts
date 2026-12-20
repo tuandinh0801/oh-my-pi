@@ -1347,6 +1347,100 @@ process.stdout.write(JSON.stringify(await github.run(process.cwd(), ["--version"
 			expect(argsOf(jsonSpy)).toContain(`/repos/${targetRepo}/actions/runs`);
 		});
 	});
+
+	it("does not report all jobs passed while a job is still in progress (issue #23565)", async () => {
+		mockSchedulerWaitWithClock();
+		const sha = "a".repeat(40);
+		const run = runSnapshot("owner/repo", 77, { head_sha: sha });
+		let job: { id: number; name: string; status: string; conclusion: string | null } = {
+			id: 201,
+			name: "Container smoke",
+			status: "in_progress",
+			conclusion: null,
+		};
+		const routes: string[] = [];
+		vi.spyOn(github, "run").mockImplementation(async (_cwd, args) => {
+			const endpoint = args.find(arg => arg.startsWith("/repos/"));
+			const route = endpoint?.slice("/repos/owner/repo/".length);
+			routes.push(route ?? args.join(" "));
+			let data: unknown;
+			switch (route) {
+				case "branches/main":
+					data = { commit: { sha } };
+					break;
+				case "actions/runs":
+					data = { workflow_runs: [run] };
+					break;
+				case "actions/runs/77":
+					data = run;
+					break;
+				case "actions/runs/77/jobs":
+					data = { jobs: [job], total_count: 1 };
+					break;
+				case "actions/jobs/201/logs":
+					return { exitCode: 0, stdout: "smoke failed", stderr: "" };
+				default:
+					throw new Error(args.join(" "));
+			}
+			return { exitCode: 0, stdout: JSON.stringify(data), stderr: "" };
+		});
+
+		const updates: string[] = [];
+		const watch = (selector: Record<string, string>, flipOnUpdate: boolean) =>
+			ghTool("/tmp/gh-run-watch-pending-job").execute(
+				"watch-pending",
+				{ op: "run_watch", repo: "owner/repo", ...selector },
+				undefined,
+				update => {
+					const text = update.content?.[0]?.type === "text" ? update.content[0].text : "";
+					updates.push(text);
+					if (flipOnUpdate && job.status === "in_progress" && text.includes("[in_progress]")) {
+						job = { ...job, status: "completed", conclusion: "failure" };
+					}
+				},
+			);
+
+		const branch = await watch({ branch: "main" }, true);
+		const shown = updates.join("\n");
+		expect(shown).toContain("[in_progress] Container smoke");
+		expect(shown).not.toContain("All workflow runs for this commit passed.");
+		const branchText = textOf(branch);
+		expect(branchText).not.toContain("All workflow runs for this commit passed.");
+		expect(branchText).toContain("Workflow runs for this commit failed.");
+		expect(branchText).toContain("smoke failed");
+		expect(routes.filter(route => route === "actions/runs/77/jobs").length).toBeGreaterThan(1);
+
+		updates.length = 0;
+		routes.length = 0;
+		job = { id: 201, name: "Container smoke", status: "completed", conclusion: "success" };
+		const passed = await watch({ run: "77" }, false);
+		expect(textOf(passed)).toContain("All jobs passed.");
+
+		updates.length = 0;
+		routes.length = 0;
+		let jobPolls = 0;
+		job = { id: 201, name: "Container smoke", status: "in_progress", conclusion: null };
+		const pendingAbort = new AbortController();
+		await ghTool("/tmp/gh-run-watch-pending-job")
+			.execute("watch-pending", { op: "run_watch", repo: "owner/repo", run: "77" }, pendingAbort.signal, update => {
+				const text = update.content?.[0]?.type === "text" ? update.content[0].text : "";
+				updates.push(text);
+				if (text.includes("[in_progress]") && ++jobPolls >= 2) pendingAbort.abort();
+			})
+			.catch(() => {});
+		expect(jobPolls).toBeGreaterThanOrEqual(2);
+		expect(updates.join("\n")).toContain("[in_progress] Container smoke");
+		expect(updates.join("\n")).not.toContain("All jobs passed.");
+		expect(routes.filter(route => route === "actions/runs/77/jobs").length).toBeGreaterThan(1);
+
+		updates.length = 0;
+		job = { ...job, status: "completed", conclusion: "failure" };
+		const failed = await watch({ run: "77" }, false);
+		const failedText = textOf(failed);
+		expect(failedText).not.toContain("All jobs passed.");
+		expect(failedText).toContain("Run failed.");
+		expect(failedText).toContain("smoke failed");
+	});
 });
 
 describe("github tool on a GitHub Enterprise host", () => {
